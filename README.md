@@ -20,9 +20,17 @@ Double-click `Start-ADAdminTool.cmd`, or run:
 powershell.exe -STA -ExecutionPolicy Bypass -File .\ADAdminTool.ps1
 ```
 
-At start it asks for an on-prem admin account (`CONTOSO\adminuser` or `adminuser@contoso.local`). The password
-stays in memory only. The domain controller is found automatically. The authorized DHCP servers are read
-from AD.
+Nothing connects at start. Click **AD**, **DNS** or **DHCP** at the top to connect just that part, so you
+only wait for what you use:
+
+- Grey: not connected. Yellow: connecting. Green: connected. Red: the connection failed (hover over it
+  for the reason; click to try again).
+- Click a green button to disconnect that part. A tab stays greyed out until its part is connected.
+- AD and DNS share one connection when the DNS server is the domain controller.
+
+The first click asks for an on-prem admin account (`CONTOSO\adminuser` or `adminuser@contoso.local`). The
+password stays in memory only. The domain controller is found automatically. If no DHCP server is filled
+in, the authorized DHCP servers are read from AD; the drop-down lists them too.
 
 ## What it does
 
@@ -58,6 +66,12 @@ It is laid out and behaves like ADUC:
   - Every object has **Object** (canonical name, dates, protect from accidental deletion) and
     **Attribute Editor** (every attribute; edit any of them).
   - Nothing is saved until **OK** or **Apply**.
+- **E-mail Addresses** (a Properties tab for users, contacts and groups, also on the right-click menu)
+  edits the `proxyAddresses` aliases:
+  - Add, edit and remove SMTP aliases and SIP or X500 addresses, and choose the primary SMTP address.
+  - Making an address primary also updates the E-mail field.
+  - Adding an address that another object already uses shows a warning first, since duplicates break mail
+    and Entra Connect sync.
 - **Drag and drop** objects from the list onto a container in the tree to move them. ADUC's warning is
   shown first.
 - **Find** searches the current container and everything below it by name, username, display name or

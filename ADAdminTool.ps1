@@ -49,6 +49,13 @@ $script:DnsRecords = @()
 $script:Leases = @()
 $script:Connecting = $false
 
+# The AD / DNS / DHCP buttons at the top. Each part connects only when its button is clicked.
+$script:Svc = [ordered]@{
+    AD   = @{ Key = 'AD'; Label = 'AD'; Button = 'btnSvcAD'; Tab = 'tabAd'; State = 'Off'; Server = '' }
+    DNS  = @{ Key = 'DNS'; Label = 'DNS'; Button = 'btnSvcDns'; Tab = 'tabDns'; State = 'Off'; Server = '' }
+    DHCP = @{ Key = 'DHCP'; Label = 'DHCP'; Button = 'btnSvcDhcp'; Tab = 'tabDhcp'; State = 'Off'; Server = '' }
+}
+
 $script:AdContainerClasses = @('domainDNS', 'organizationalUnit', 'container', 'builtinDomain', 'lostAndFound',
     'msDS-QuotaContainer', 'msTPM-InformationObjectsContainer', 'msDS-PasswordSettingsContainer', 'msImaging-PSPs')
 $script:AdCurrent = $null      # @{ DN; Name } of the container shown on the right
@@ -329,6 +336,15 @@ $script:sbAdGetAttrs = {
     $h = @{}
     foreach ($a in $Attrs) { $h[$a] = [string]$o.$a }
     $h
+}
+
+# Other objects that already use an e-mail address (as an alias or as their mail attribute).
+$script:sbAdProxyInUse = {
+    param($Address, $DN)
+    Import-Module ActiveDirectory
+    $e = $Address -replace '\\', '\5c' -replace '\(', '\28' -replace '\)', '\29' -replace '\*', '\2a'
+    Get-ADObject -LDAPFilter "(|(proxyAddresses=smtp:$e)(mail=$e))" |
+        Where-Object { $_.DistinguishedName -ne $DN } | ForEach-Object { [string]$_.Name }
 }
 
 # Saves the Properties dialog.
@@ -697,6 +713,28 @@ $xaml = @'
       <Setter Property="Margin" Value="0,0,6,6"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
+    <Style x:Key="SvcButton" TargetType="Button">
+      <Setter Property="MinWidth" Value="70"/>
+      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="Padding" Value="12,4"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Background" Value="#CBD5E0"/>
+      <Setter Property="Foreground" Value="#2D3748"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Background="{TemplateBinding Background}" CornerRadius="3" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Opacity" Value="0.85"/></Trigger>
+        <Trigger Property="IsPressed" Value="True"><Setter Property="Opacity" Value="0.7"/></Trigger>
+      </Style.Triggers>
+    </Style>
     <Style TargetType="DataGrid">
       <Setter Property="AutoGenerateColumns" Value="True"/>
       <Setter Property="IsReadOnly" Value="True"/>
@@ -722,7 +760,10 @@ $xaml = @'
         <TextBlock Text="DHCP server" Foreground="White" VerticalAlignment="Center" Margin="6,0,4,6"/>
         <ComboBox x:Name="cmbDhcp" Width="200" IsEditable="True" ToolTip="Authorized DHCP servers are listed after you connect"/>
         <Button x:Name="btnCred" Content="Credentials..."/>
-        <Button x:Name="btnConnect" Content="Connect" FontWeight="SemiBold"/>
+        <TextBlock Text="Connect:" Foreground="White" VerticalAlignment="Center" Margin="8,0,6,6"/>
+        <Button x:Name="btnSvcAD" Style="{StaticResource SvcButton}"/>
+        <Button x:Name="btnSvcDns" Style="{StaticResource SvcButton}"/>
+        <Button x:Name="btnSvcDhcp" Style="{StaticResource SvcButton}"/>
         <TextBlock x:Name="txtWho" Foreground="#BFD7F5" VerticalAlignment="Center" Margin="4,0,0,6"/>
       </WrapPanel>
     </Border>
@@ -766,7 +807,7 @@ $xaml = @'
               <Border DockPanel.Dock="Top" Background="#F1F4F8" BorderBrush="#CCCCCC" BorderThickness="1,1,1,0" Padding="8,4">
                 <DockPanel>
                   <TextBlock x:Name="txtAdCount" DockPanel.Dock="Right" Foreground="#666666"/>
-                  <TextBlock x:Name="txtAdPath" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="Connect to see the domain."/>
+                  <TextBlock x:Name="txtAdPath" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="Click AD at the top to connect."/>
                 </DockPanel>
               </Border>
               <DataGrid x:Name="gridAd" AutoGenerateColumns="False" GridLinesVisibility="None" AlternatingRowBackground="White"
@@ -800,7 +841,7 @@ $xaml = @'
         </DockPanel>
       </TabItem>
 
-      <TabItem Header="DNS">
+      <TabItem x:Name="tabDns" Header="DNS">
         <Grid Margin="8">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="360"/>
@@ -831,7 +872,7 @@ $xaml = @'
         </Grid>
       </TabItem>
 
-      <TabItem Header="DHCP">
+      <TabItem x:Name="tabDhcp" Header="DHCP">
         <Grid Margin="8">
           <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
@@ -1291,6 +1332,8 @@ function Request-Credential {
     if (-not $r) { return $false }
     if (-not $r.User.Trim() -or $r.User.Trim().EndsWith('\') -or $r.Password.Length -eq 0) { throw 'Username and password are both required.' }
     $script:Cred = New-Object System.Management.Automation.PSCredential($r.User.Trim(), $r.Password)
+    # New credentials: every open connection belonged to the old account.
+    foreach ($k in @($script:Svc.Keys)) { if ($script:Svc[$k].State -ne 'Off') { Disconnect-Service $k -KeepSessions } }
     Clear-RemoteSessions
     $ui.txtWho.Text = "Using $($script:Cred.UserName)"
     Save-ToolSettings
@@ -1302,6 +1345,16 @@ function Request-Credential {
 function Clear-RemoteSessions {
     foreach ($s in @($script:Sessions.Values)) { Remove-PSSession -Session $s -ErrorAction SilentlyContinue }
     $script:Sessions = @{}
+}
+
+function Remove-RemoteSession([string]$ComputerName) {
+    $key = $ComputerName.ToLowerInvariant()
+    $s = $script:Sessions[$key]
+    if ($s) {
+        Remove-PSSession -Session $s -ErrorAction SilentlyContinue
+        $script:Sessions.Remove($key)
+        Write-Log "Disconnected from $ComputerName"
+    }
 }
 
 function Get-RemoteSession([string]$ComputerName) {
@@ -2294,6 +2347,151 @@ function Edit-PropAttribute($Ctx) {
     Update-PropAttrGrid $Ctx
 }
 
+# ---- E-mail Addresses tab (proxyAddresses): aliases, primary SMTP address, SIP/X500 addresses.
+function Add-PropProxyTab($Tabs, $State) {
+    $tab = New-Object Windows.Controls.TabItem
+    $tab.Header = 'E-mail Addresses'
+    $dock = New-Object Windows.Controls.DockPanel
+    $dock.Margin = '12'
+    $note = New-Object Windows.Controls.TextBlock
+    $note.TextWrapping = 'Wrap'; $note.Margin = '0,0,0,8'; $note.Foreground = '#444444'
+    $note.Text = ('The primary SMTP address is the reply address people see; the other SMTP addresses are aliases that also receive mail. ' +
+        'Making an address primary also updates the E-mail field on the General tab. Changes are saved when you click OK or Apply.')
+    [Windows.Controls.DockPanel]::SetDock($note, 'Top'); [void]$dock.Children.Add($note)
+
+    $grid = New-Object Windows.Controls.DataGrid
+    $grid.AutoGenerateColumns = $false; $grid.IsReadOnly = $true; $grid.CanUserAddRows = $false; $grid.HeadersVisibility = 'Column'
+    $grid.GridLinesVisibility = 'Horizontal'; $grid.HorizontalGridLinesBrush = '#E6E6E6'; $grid.SelectionMode = 'Extended'; $grid.RowHeight = 22
+    foreach ($c in @(@('Type', 'Type', 70), @('Address', 'Address', 0), @('Primary', 'Primary', 70))) {
+        $tc = New-Object Windows.Controls.DataGridTextColumn
+        $tc.Header = $c[0]; $tc.Binding = New-Object Windows.Data.Binding($c[1])
+        $tc.Width = if ($c[2]) { New-Object Windows.Controls.DataGridLength($c[2]) } else { New-Object Windows.Controls.DataGridLength(1, [Windows.Controls.DataGridLengthUnitType]::Star) }
+        [void]$grid.Columns.Add($tc)
+    }
+    $list = New-Object Collections.ArrayList
+    foreach ($v in ([string]$State.A['proxyAddresses'] -split "\r?\n")) { if ($v.Trim()) { [void]$list.Add($v.Trim()) } }
+    $ctx = @{ State = $State; Grid = $grid; List = $list }
+
+    $bp = New-Object Windows.Controls.WrapPanel
+    $bp.Margin = '0,8,0,0'
+    foreach ($spec in @(@('Add...', 'add'), @('Edit...', 'edit'), @('Remove', 'remove'), @('Set as Primary', 'primary'))) {
+        $b = New-Object Windows.Controls.Button
+        $b.Content = $spec[0]; $b.Tag = @{ Ctx = $ctx; Op = $spec[1] }; $b.Margin = '0,0,6,0'; $b.Padding = '10,3'; $b.MinWidth = 70
+        $b.Add_Click({
+            param($sender, $e)
+            $t = $sender.Tag
+            Invoke-Safe -What 'E-mail addresses' -Action {
+                switch ($t.Op) {
+                    'add'     { Add-ProxyAddressDialog $t.Ctx $null }
+                    'edit'    { $sel = @($t.Ctx.Grid.SelectedItems); if ($sel.Count -ne 1) { throw 'Select one address to edit.' }; Add-ProxyAddressDialog $t.Ctx $sel[0] }
+                    'remove'  { Remove-ProxyAddresses $t.Ctx @($t.Ctx.Grid.SelectedItems) }
+                    'primary' { $sel = @($t.Ctx.Grid.SelectedItems); if ($sel.Count -ne 1) { throw 'Select one SMTP address.' }; Set-ProxyPrimary $t.Ctx $sel[0].Address }
+                }
+            }
+        })
+        [void]$bp.Children.Add($b)
+    }
+    [Windows.Controls.DockPanel]::SetDock($bp, 'Bottom'); [void]$dock.Children.Add($bp)
+    [void]$dock.Children.Add($grid)
+    $grid.Tag = $ctx
+    $grid.Add_MouseDoubleClick({
+        param($sender, $e)
+        $c = $sender.Tag
+        $r = $sender.SelectedItem
+        if ($r) { Invoke-Safe -What 'E-mail addresses' -Action { Add-ProxyAddressDialog $c $r } }
+    })
+    [void]$State.Bindings.Add(@{ Kind = 'Proxy'; List = $list; Orig = @($list) })
+    Update-ProxyGrid $ctx
+    $tab.Content = $dock
+    [void]$Tabs.Items.Add($tab)
+}
+
+function Get-ProxyRows($List) {
+    $rows = foreach ($raw in $List) {
+        $i = $raw.IndexOf(':')
+        $prefix = if ($i -gt 0) { $raw.Substring(0, $i) } else { '' }
+        [pscustomobject]@{
+            Type    = $prefix.ToUpperInvariant()
+            Address = if ($i -gt 0) { $raw.Substring($i + 1) } else { $raw }
+            Primary = if ($prefix -ceq 'SMTP') { 'Yes' } else { '' }
+            Raw     = $raw
+        }
+    }
+    @($rows | Sort-Object @{ Expression = { if ($_.Primary) { 0 } else { 1 } } }, @{ Expression = { if ($_.Type -eq 'SMTP') { 0 } else { 1 } } }, Type, Address)
+}
+
+function Update-ProxyGrid($Ctx) { $Ctx.Grid.ItemsSource = @(Get-ProxyRows $Ctx.List) }
+
+function Test-ProxyExists($List, [string]$Type, [string]$Address, [string]$Except) {
+    @($List | Where-Object { $_ -ne $Except -and $_.ToLowerInvariant() -eq "$($Type.ToLowerInvariant()):$($Address.ToLowerInvariant())" }).Count -gt 0
+}
+
+# Changes the list only; nothing reaches AD until OK or Apply.
+function Add-ProxyAddress($Ctx, [string]$Type, [string]$Address, [bool]$MakePrimary, [string]$Replace) {
+    $Type = $Type.Trim().TrimEnd(':'); $Address = $Address.Trim()
+    if (-not $Type -or -not $Address) { throw 'Type and address are both required.' }
+    if ($Type -match '[:\s]') { throw 'The type cannot contain spaces or a colon.' }
+    $isSmtp = $Type -eq 'SMTP'
+    if ($isSmtp -and $Address -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') { throw "'$Address' is not a valid e-mail address." }
+    if (Test-ProxyExists $Ctx.List $Type $Address $Replace) { throw "$Type`:$Address is already in the list." }
+    $wasPrimary = $Replace -and $Replace.StartsWith('SMTP:', [StringComparison]::Ordinal)
+    if ($Replace) { $Ctx.List.Remove($Replace) }
+    $hasPrimary = @($Ctx.List | Where-Object { $_.StartsWith('SMTP:', [StringComparison]::Ordinal) }).Count -gt 0
+    if ($isSmtp -and ($MakePrimary -or $wasPrimary -or -not $hasPrimary)) {
+        [void]$Ctx.List.Add("smtp:$Address")
+        Set-ProxyPrimary $Ctx $Address
+    }
+    else {
+        [void]$Ctx.List.Add($(if ($isSmtp) { "smtp:$Address" } else { "$($Type.ToUpperInvariant()):$Address" }))
+        Update-ProxyGrid $Ctx
+    }
+}
+
+function Set-ProxyPrimary($Ctx, [string]$Address) {
+    $target = @($Ctx.List | Where-Object { $_ -like 'smtp:*' -and $_.Substring(5) -eq $Address })[0]
+    if (-not $target) { throw 'Only an SMTP address can be the primary address.' }
+    for ($i = 0; $i -lt $Ctx.List.Count; $i++) {
+        $v = [string]$Ctx.List[$i]
+        if ($v.StartsWith('SMTP:', [StringComparison]::Ordinal)) { $Ctx.List[$i] = 'smtp:' + $v.Substring(5) }
+    }
+    $i = $Ctx.List.IndexOf($target)
+    if ($i -lt 0) { $i = $Ctx.List.IndexOf('smtp:' + $target.Substring(5)) }
+    $Ctx.List[$i] = 'SMTP:' + $target.Substring(5)
+    # Keep the E-mail field (mail attribute) on the General tab in step with the primary address.
+    $mail = @($Ctx.State.Bindings | Where-Object { $_.Kind -eq 'Attr' -and $_.Attr -eq 'mail' })[0]
+    if ($mail) { $mail.Control.Text = $target.Substring(5) }
+    Update-ProxyGrid $Ctx
+}
+
+function Remove-ProxyAddresses($Ctx, [object[]]$Rows) {
+    $Rows = @($Rows)
+    if (-not $Rows.Count) { throw 'Select one or more addresses to remove.' }
+    $primary = @($Rows | Where-Object { $_.Primary })
+    $otherSmtp = @(Get-ProxyRows $Ctx.List | Where-Object { $_.Type -eq 'SMTP' -and -not $_.Primary -and ($Rows.Raw -notcontains $_.Raw) })
+    if ($primary.Count -and $otherSmtp.Count) { throw 'That is the primary address. Make another SMTP address primary first, then remove it.' }
+    $list = ($Rows | ForEach-Object { "$($_.Type):$($_.Address)" }) -join "`n"
+    if (-not (Confirm-Action "Remove these addresses?`n`n$list" 'Remove')) { return }
+    foreach ($r in $Rows) { $Ctx.List.Remove($r.Raw) }
+    Update-ProxyGrid $Ctx
+}
+
+function Add-ProxyAddressDialog($Ctx, $Row) {
+    $editing = [bool]$Row
+    $hasPrimary = @($Ctx.List | Where-Object { $_.StartsWith('SMTP:', [StringComparison]::Ordinal) }).Count -gt 0
+    $r = Show-InputDialog -Title $(if ($editing) { 'Edit E-mail Address' } else { 'New E-mail Address' }) -Fields @(
+        @{ Name = 'Type'; Label = 'Type:'; Type = 'Combo'; Editable = $true; Items = @('SMTP', 'SIP', 'X500', 'X400'); Default = $(if ($editing) { $Row.Type } else { 'SMTP' }) },
+        @{ Name = 'Address'; Label = 'Address:'; Default = $(if ($editing) { $Row.Address } else { '' }) },
+        @{ Name = 'Primary'; Label = 'Make this the primary SMTP address'; Type = 'Check'; Default = $(if ($editing) { [bool]$Row.Primary } else { -not $hasPrimary }) })
+    if (-not $r) { return }
+    $type = $r.Type.Trim().TrimEnd(':').ToUpperInvariant()
+    $addr = $r.Address.Trim()
+    if ($type -eq 'SMTP' -and $addr -and -not ($editing -and $Row.Type -eq 'SMTP' -and $Row.Address -eq $addr)) {
+        $used = @(Invoke-Remote (Get-DcName) $script:sbAdProxyInUse @($addr, $Ctx.State.DN))
+        if ($used.Count -and -not (Confirm-Action "$addr is already used by: $($used -join ', ').`n`nTwo objects with the same address cause mail and directory sync problems. Add it anyway?" 'Address in use')) { return }
+    }
+    Add-ProxyAddress $Ctx $type $addr $r.Primary $(if ($editing) { $Row.Raw } else { $null })
+}
+
 function Add-PropObjectTab($Tabs, $State) {
     $A = $State.A
     $p = New-PropPage 'Object'
@@ -2377,6 +2575,7 @@ function Add-PropUserTabs($Tabs, $State) {
     [void](Add-PropText $p $State 'E-mail:' 'mail')
     [void](Add-PropText $p $State 'Web page:' 'wWWHomePage')
     [void]$Tabs.Items.Add($p.Tab)
+    Add-PropProxyTab $Tabs $State
 
     $p = New-PropPage 'Address'
     [void](Add-PropText $p $State 'Street:' 'streetAddress' -Multi)
@@ -2512,6 +2711,7 @@ function Add-PropGroupTabs($Tabs, $State) {
     Add-PropCombo $p $State 'Group type:' 'GroupCategory' @('Security', 'Distribution') $cat $null (-not $builtin)
     [void](Add-PropText $p $State 'Notes:' 'info' -Multi)
     [void]$Tabs.Items.Add($p.Tab)
+    Add-PropProxyTab $Tabs $State
 
     Add-PropLinkTab $Tabs $State 'member' 'Members' @('user', 'group', 'computer', 'contact', 'msa')
     Add-PropLinkTab $Tabs $State 'memberOf' 'Member Of' @('group')
@@ -2566,6 +2766,7 @@ function Add-PropContactTabs($Tabs, $State) {
     [void](Add-PropText $p $State 'E-mail:' 'mail')
     [void](Add-PropText $p $State 'Web page:' 'wWWHomePage')
     [void]$Tabs.Items.Add($p.Tab)
+    Add-PropProxyTab $Tabs $State
 
     $p = New-PropPage 'Address'
     [void](Add-PropText $p $State 'Street:' 'streetAddress' -Multi)
@@ -2689,6 +2890,14 @@ function Save-AdProps($State) {
                 if ($new -cne $b.Orig) {
                     [void]$changedNames.Add($b.Attr)
                     if ($new.Trim() -eq '') { [void]$clr.Add($b.Attr) } else { $rep[$b.Attr] = $new }
+                }
+            }
+            'Proxy' {
+                $new = @($b.List)
+                if ((@($new | Sort-Object -CaseSensitive) -join "`n") -cne (@($b.Orig | Sort-Object -CaseSensitive) -join "`n")) {
+                    [void]$changedNames.Add('e-mail addresses')
+                    $clr.Remove('proxyAddresses'); $rep.Remove('proxyAddresses')
+                    if ($new.Count) { $rep.proxyAddresses = [string[]]$new } else { [void]$clr.Add('proxyAddresses') }
                 }
             }
             'AttrCombo' {
@@ -2854,6 +3063,9 @@ function Open-AdContextMenu($Target, [object[]]$Rows) {
         if ($allUsers) {
             [void]$m.Items.Add((New-CtxItem 'Reset Password...' { param($c) Reset-AdPasswordDialog $c.Rows } $ctx 0xE8D7))
             if (@($Rows | Where-Object { $_.Locked }).Count) { [void]$m.Items.Add((New-CtxItem 'Unlock Account' { param($c) Invoke-AdAccountAction @($c.Rows | Where-Object { $_.Locked }) 'Unlock' } $ctx 0xE785)) }
+        }
+        if ($one -and $r.Class -in 'user', 'inetOrgPerson', 'contact', 'group') {
+            [void]$m.Items.Add((New-CtxItem 'E-mail Addresses...' { param($c) Show-AdObjectProperties $c.Rows[0].DN -StartTab 'E-mail Addresses' } $ctx 0xE715))
         }
         if ($one -and $r.Class -eq 'computer') {
             [void]$m.Items.Add((New-CtxItem 'LAPS password...' { param($c) Show-AdLapsWindow $c.Rows[0] } $ctx 0xE8D7))
@@ -3187,29 +3399,144 @@ $ui.txtDns.Text = $script:Settings.Dns
 $ui.cmbDhcp.Text = $script:Settings.Dhcp
 Initialize-ConsoleButtons
 
-# ---- top bar
-function Connect-All {
-    if (-not $script:Cred) { if (-not (Request-Credential)) { return } }
-    $dc = Get-DcName
-    Set-Status "Connecting to $dc ..."
-    $script:DomainInfo = Invoke-Remote $dc $script:sbAdInfo
-    if (-not $ui.txtDomain.Text.Trim()) { $ui.txtDomain.Text = $script:DomainInfo.DNSRoot }
-    Invoke-Safe -What 'Load Active Directory' -Action { Initialize-AdTree }
-    Invoke-Safe -What 'Load DNS zones' -Action { Update-DnsZones }
-    $script:Connecting = $true
-    try { Invoke-Safe -What 'Find DHCP servers' -Action { Update-DhcpServerList } } finally { $script:Connecting = $false }
-    if ($ui.cmbDhcp.Text.Trim()) { Invoke-Safe -What 'Load DHCP scopes' -Action { Update-DhcpScopes } }
-    Save-ToolSettings
-    Set-Status "Connected to $($script:DomainInfo.DNSRoot) via $dc as $($script:Cred.UserName)."
+# ---- top bar: AD / DNS / DHCP connect buttons (grey = not connected, green = connected)
+$script:SvcColors = @{
+    Off   = @('#CBD5E0', '#2D3748')
+    Busy  = @('#F6E05E', '#2D3748')
+    On    = @('#38A169', '#FFFFFF')
+    Error = @('#E53E3E', '#FFFFFF')
 }
 
-$ui.btnCred.Add_Click({ Invoke-Safe -What 'Credentials' -Action { if (Request-Credential) { Set-Status "Credentials set for $($script:Cred.UserName). Click Connect." } } })
-$ui.btnConnect.Add_Click({ Invoke-Safe -What 'Connect' -Action { Clear-RemoteSessions; Connect-All } })
+function Set-ServiceState([string]$Key, [string]$State, [string]$Detail) {
+    $s = $script:Svc[$Key]
+    $s.State = $State
+    $b = $ui[$s.Button]
+    $b.Background = $script:SvcColors[$State][0]
+    $b.Foreground = $script:SvcColors[$State][1]
+    $sp = New-Object Windows.Controls.StackPanel
+    $sp.Orientation = 'Horizontal'
+    $dot = New-Object Windows.Controls.TextBlock
+    $dot.Text = [string][char]0x25CF; $dot.Margin = '0,0,6,0'; $dot.VerticalAlignment = 'Center'
+    $txt = New-Object Windows.Controls.TextBlock
+    $txt.Text = if ($State -eq 'Busy') { "$($s.Label)..." } else { $s.Label }
+    $txt.VerticalAlignment = 'Center'
+    [void]$sp.Children.Add($dot); [void]$sp.Children.Add($txt)
+    $b.Content = $sp
+    $b.ToolTip = switch ($State) {
+        'Off'   { "$($s.Label) is not connected. Click to connect." }
+        'Busy'  { "Connecting to $($s.Label)..." }
+        'On'    { "$($s.Label) is connected to $($s.Server). Click to disconnect." }
+        'Error' { "$($s.Label) could not connect: $Detail`nClick to try again." }
+    }
+    $tab = $ui[$s.Tab]
+    if ($tab -and $tab.Content) { $tab.Content.IsEnabled = ($State -eq 'On') }
+    Update-Ui
+}
+
+function Update-DhcpServerListQuietly {
+    $script:Connecting = $true
+    try { Update-DhcpServerList } finally { $script:Connecting = $false }
+}
+
+function Connect-Service([string]$Key) {
+    $s = $script:Svc[$Key]
+    if ($s.State -eq 'Busy') { return }
+    if ($s.State -eq 'On') { Disconnect-Service $Key; Set-Status "$($s.Label) disconnected."; return }
+    if (-not $script:Cred) { if (-not (Request-Credential)) { return } }
+    Set-ServiceState $Key 'Busy'
+    try {
+        switch ($Key) {
+            'AD' {
+                $s.Server = Get-DcName
+                Set-Status "Connecting to Active Directory on $($s.Server) ..."
+                $script:DomainInfo = Invoke-Remote $s.Server $script:sbAdInfo
+                if (-not $ui.txtDomain.Text.Trim()) { $ui.txtDomain.Text = $script:DomainInfo.DNSRoot }
+                Initialize-AdTree
+            }
+            'DNS' {
+                $s.Server = Get-DnsServerName
+                Set-Status "Connecting to DNS on $($s.Server) ..."
+                Update-DnsZones
+            }
+            'DHCP' {
+                # Only ask AD for the list of DHCP servers when none is filled in (it costs a connection to the DC).
+                if (-not $ui.cmbDhcp.Text.Trim()) { Set-Status 'Finding DHCP servers ...'; Update-DhcpServerListQuietly }
+                $s.Server = Get-DhcpServerName
+                Set-Status "Connecting to DHCP on $($s.Server) ..."
+                Update-DhcpScopes
+            }
+        }
+        Set-ServiceState $Key 'On'
+        Save-ToolSettings
+        if ($Key -eq 'AD') { Set-Status "Active Directory: connected to $($script:DomainInfo.DNSRoot) via $($s.Server) as $($script:Cred.UserName)." }
+    }
+    catch {
+        Set-ServiceState $Key 'Error' ($_.Exception.Message -replace '\s+', ' ')
+        throw
+    }
+}
+
+function Disconnect-Service([string]$Key, [switch]$KeepSessions) {
+    $s = $script:Svc[$Key]
+    $srv = $s.Server
+    switch ($Key) {
+        'AD' {
+            $ui.treeAd.Items.Clear()
+            $ui.gridAd.ItemsSource = $null
+            $script:AdCurrent = $null; $script:AdFind = $null; $script:DomainInfo = $null
+            $ui.txtAdPath.Text = 'Click AD at the top to connect.'; $ui.txtAdPath.ToolTip = $null; $ui.txtAdCount.Text = ''
+        }
+        'DNS' {
+            $ui.gridZones.ItemsSource = $null; $ui.gridDns.ItemsSource = $null
+            $script:DnsRecords = @(); $ui.txtDnsCount.Text = ''
+        }
+        'DHCP' {
+            $ui.gridScopes.ItemsSource = $null; $ui.gridLeases.ItemsSource = $null; $ui.gridRes.ItemsSource = $null
+            $script:Leases = @(); $ui.txtLeaseCount.Text = ''
+        }
+    }
+    $s.Server = ''
+    Set-ServiceState $Key 'Off'
+    # Close the remote session unless another connected part (AD and DNS often share the DC) still uses it.
+    if (-not $KeepSessions -and $srv) {
+        if (-not @($script:Svc.Values | Where-Object { $_.State -eq 'On' -and $_.Server -eq $srv }).Count) { Remove-RemoteSession $srv }
+    }
+}
+
+foreach ($k in @($script:Svc.Keys)) {
+    Set-ServiceState $k 'Off'
+    $ui[$script:Svc[$k].Button].Tag = $k
+    $ui[$script:Svc[$k].Button].Add_Click({
+        param($sender, $e)
+        $key = $sender.Tag
+        Invoke-Safe -What "Connect $key" -Action { Connect-Service $key }
+    })
+}
+
+$ui.btnCred.Add_Click({ Invoke-Safe -What 'Credentials' -Action { if (Request-Credential) { Set-Status "Credentials set for $($script:Cred.UserName). Click AD, DNS or DHCP to connect." } } })
+$ui.tabs.Add_SelectionChanged({
+    param($sender, $e)
+    if ($e.OriginalSource -ne $ui.tabs) { return }
+    $s = @($script:Svc.Values | Where-Object { $ui[$_.Tab] -eq $ui.tabs.SelectedItem })[0]
+    if ($s -and $s.State -ne 'On') { $ui.txtStatus.Text = "$($s.Label) is not connected. Click $($s.Label) at the top to connect." }
+})
+$ui.cmbDhcp.Add_DropDownOpened({
+    if ($ui.cmbDhcp.Items.Count -eq 0 -and $script:Cred) { Invoke-Safe -What 'Find DHCP servers' -Action { Update-DhcpServerListQuietly } }
+})
 $ui.cmbDhcp.Add_SelectionChanged({
     param($sender, $e)
     if ($e.AddedItems.Count -and -not $script:Connecting) {
         $ui.cmbDhcp.Text = [string]$e.AddedItems[0]
-        Invoke-Safe -What 'Load DHCP scopes' -Action { Update-DhcpScopes }
+        if ($script:Svc.DHCP.State -eq 'On') {
+            # Switch the DHCP tab to the newly picked server.
+            Invoke-Safe -What 'Load DHCP scopes' -Action {
+                $old = $script:Svc.DHCP.Server
+                Update-DhcpScopes
+                $script:Svc.DHCP.Server = Get-DhcpServerName
+                Set-ServiceState 'DHCP' 'On'
+                if ($old -and $old -ne $script:Svc.DHCP.Server -and -not @($script:Svc.Values | Where-Object { $_.State -eq 'On' -and $_.Server -eq $old }).Count) { Remove-RemoteSession $old }
+            }
+        }
     }
 })
 
@@ -3456,7 +3783,7 @@ Read-Host 'Finished. Press Enter to close'
 # ---- window lifetime
 $script:Window.Add_ContentRendered({
     Write-Log "Started. Settings: $script:SettingsFile  Log: $script:LogFile"
-    Invoke-Safe -What 'Connect' -Action { if (Request-Credential) { Connect-All } }
+    Set-Status 'Click AD, DNS or DHCP at the top to connect. Each one connects on its own, so you only wait for what you use.'
 })
 $script:Window.Add_Closing({
     Save-ToolSettings
