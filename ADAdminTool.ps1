@@ -49,12 +49,14 @@ $script:DnsRecords = @()
 $script:Leases = @()
 $script:Connecting = $false
 
-# The AD / DNS / DHCP buttons at the top. Each part connects only when its button is clicked.
+# The AD / DNS / DHCP tabs. Each part connects the first time its tab is opened (lazy loading),
+# and its tab header shows a status dot.
 $script:Svc = [ordered]@{
-    AD   = @{ Key = 'AD'; Label = 'AD'; Button = 'btnSvcAD'; Tab = 'tabAd'; State = 'Off'; Server = '' }
-    DNS  = @{ Key = 'DNS'; Label = 'DNS'; Button = 'btnSvcDns'; Tab = 'tabDns'; State = 'Off'; Server = '' }
-    DHCP = @{ Key = 'DHCP'; Label = 'DHCP'; Button = 'btnSvcDhcp'; Tab = 'tabDhcp'; State = 'Off'; Server = '' }
+    AD   = @{ Key = 'AD'; Label = 'AD'; Header = 'Active Directory Users and Computers'; Tab = 'tabAd'; State = 'Off'; Server = '' }
+    DNS  = @{ Key = 'DNS'; Label = 'DNS'; Header = 'DNS'; Tab = 'tabDns'; State = 'Off'; Server = '' }
+    DHCP = @{ Key = 'DHCP'; Label = 'DHCP'; Header = 'DHCP'; Tab = 'tabDhcp'; State = 'Off'; Server = '' }
 }
+$script:PendingConnect = $null
 
 $script:AdContainerClasses = @('domainDNS', 'organizationalUnit', 'container', 'builtinDomain', 'lostAndFound',
     'msDS-QuotaContainer', 'msTPM-InformationObjectsContainer', 'msDS-PasswordSettingsContainer', 'msImaging-PSPs')
@@ -713,28 +715,6 @@ $xaml = @'
       <Setter Property="Margin" Value="0,0,6,6"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
-    <Style x:Key="SvcButton" TargetType="Button">
-      <Setter Property="MinWidth" Value="70"/>
-      <Setter Property="Margin" Value="0,0,6,6"/>
-      <Setter Property="Padding" Value="12,4"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Background" Value="#CBD5E0"/>
-      <Setter Property="Foreground" Value="#2D3748"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border Background="{TemplateBinding Background}" CornerRadius="3" Padding="{TemplateBinding Padding}">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-      <Style.Triggers>
-        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Opacity" Value="0.85"/></Trigger>
-        <Trigger Property="IsPressed" Value="True"><Setter Property="Opacity" Value="0.7"/></Trigger>
-      </Style.Triggers>
-    </Style>
     <Style TargetType="DataGrid">
       <Setter Property="AutoGenerateColumns" Value="True"/>
       <Setter Property="IsReadOnly" Value="True"/>
@@ -760,10 +740,6 @@ $xaml = @'
         <TextBlock Text="DHCP server" Foreground="White" VerticalAlignment="Center" Margin="6,0,4,6"/>
         <ComboBox x:Name="cmbDhcp" Width="200" IsEditable="True" ToolTip="Authorized DHCP servers are listed after you connect"/>
         <Button x:Name="btnCred" Content="Credentials..."/>
-        <TextBlock Text="Connect:" Foreground="White" VerticalAlignment="Center" Margin="8,0,6,6"/>
-        <Button x:Name="btnSvcAD" Style="{StaticResource SvcButton}"/>
-        <Button x:Name="btnSvcDns" Style="{StaticResource SvcButton}"/>
-        <Button x:Name="btnSvcDhcp" Style="{StaticResource SvcButton}"/>
         <TextBlock x:Name="txtWho" Foreground="#BFD7F5" VerticalAlignment="Center" Margin="4,0,0,6"/>
       </WrapPanel>
     </Border>
@@ -807,7 +783,7 @@ $xaml = @'
               <Border DockPanel.Dock="Top" Background="#F1F4F8" BorderBrush="#CCCCCC" BorderThickness="1,1,1,0" Padding="8,4">
                 <DockPanel>
                   <TextBlock x:Name="txtAdCount" DockPanel.Dock="Right" Foreground="#666666"/>
-                  <TextBlock x:Name="txtAdPath" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="Click AD at the top to connect."/>
+                  <TextBlock x:Name="txtAdPath" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="Not connected."/>
                 </DockPanel>
               </Border>
               <DataGrid x:Name="gridAd" AutoGenerateColumns="False" GridLinesVisibility="None" AlternatingRowBackground="White"
@@ -3399,38 +3375,67 @@ $ui.txtDns.Text = $script:Settings.Dns
 $ui.cmbDhcp.Text = $script:Settings.Dhcp
 Initialize-ConsoleButtons
 
-# ---- top bar: AD / DNS / DHCP connect buttons (grey = not connected, green = connected)
-$script:SvcColors = @{
-    Off   = @('#CBD5E0', '#2D3748')
-    Busy  = @('#F6E05E', '#2D3748')
-    On    = @('#38A169', '#FFFFFF')
-    Error = @('#E53E3E', '#FFFFFF')
-}
+# ---- AD / DNS / DHCP connections: each part connects the first time its tab is opened (lazy loading).
+# The tab header shows a dot: grey = not connected, yellow = connecting, green = connected, red = failed.
+$script:SvcColors = @{ Off = '#A0AEC0'; Busy = '#D69E2E'; On = '#38A169'; Error = '#E53E3E' }
 
 function Set-ServiceState([string]$Key, [string]$State, [string]$Detail) {
     $s = $script:Svc[$Key]
     $s.State = $State
-    $b = $ui[$s.Button]
-    $b.Background = $script:SvcColors[$State][0]
-    $b.Foreground = $script:SvcColors[$State][1]
+    $tab = $ui[$s.Tab]
+
     $sp = New-Object Windows.Controls.StackPanel
     $sp.Orientation = 'Horizontal'
+    $sp.Background = 'Transparent'   # so the whole header takes clicks
+    $sp.Tag = $Key
     $dot = New-Object Windows.Controls.TextBlock
-    $dot.Text = [string][char]0x25CF; $dot.Margin = '0,0,6,0'; $dot.VerticalAlignment = 'Center'
+    $dot.Text = [string][char]0x25CF; $dot.Foreground = $script:SvcColors[$State]
+    $dot.Margin = '0,0,6,0'; $dot.VerticalAlignment = 'Center'
     $txt = New-Object Windows.Controls.TextBlock
-    $txt.Text = if ($State -eq 'Busy') { "$($s.Label)..." } else { $s.Label }
-    $txt.VerticalAlignment = 'Center'
+    $txt.Text = $s.Header; $txt.VerticalAlignment = 'Center'
     [void]$sp.Children.Add($dot); [void]$sp.Children.Add($txt)
-    $b.Content = $sp
-    $b.ToolTip = switch ($State) {
-        'Off'   { "$($s.Label) is not connected. Click to connect." }
-        'Busy'  { "Connecting to $($s.Label)..." }
-        'On'    { "$($s.Label) is connected to $($s.Server). Click to disconnect." }
-        'Error' { "$($s.Label) could not connect: $Detail`nClick to try again." }
+    $sp.ToolTip = switch ($State) {
+        'Off'   { 'Not connected. Connects when you open this tab.' }
+        'Busy'  { 'Connecting...' }
+        'On'    { "Connected to $($s.Server). Right-click to reconnect or disconnect." }
+        'Error' { "Could not connect: $Detail`nClick the tab to try again." }
     }
-    $tab = $ui[$s.Tab]
-    if ($tab -and $tab.Content) { $tab.Content.IsEnabled = ($State -eq 'On') }
+    # Clicking the header of the open tab retries a part that is not connected.
+    $sp.Add_MouseLeftButtonUp({ param($sender, $e) Request-ServiceConnect $sender.Tag })
+
+    $menu = New-Object Windows.Controls.ContextMenu
+    $items = switch ($State) { 'On' { @('Reconnect', 'Disconnect') } 'Busy' { @() } default { @('Connect') } }
+    foreach ($op in $items) {
+        $mi = New-Object Windows.Controls.MenuItem
+        $mi.Header = $op; $mi.Tag = @{ Key = $Key; Op = $op }
+        $mi.Add_Click({
+            param($sender, $e)
+            $t = $sender.Tag
+            Invoke-Safe -What "$($t.Op) $($t.Key)" -Action {
+                if ($t.Op -ne 'Connect') { Disconnect-Service $t.Key }
+                if ($t.Op -ne 'Disconnect') { Connect-Service $t.Key } else { Set-Status "$($script:Svc[$t.Key].Label) disconnected." }
+            }
+        })
+        [void]$menu.Items.Add($mi)
+    }
+    if ($menu.Items.Count) { $sp.ContextMenu = $menu }
+
+    $tab.Header = $sp
+    if ($tab.Content) { $tab.Content.IsEnabled = ($State -eq 'On') }
     Update-Ui
+}
+
+# Queues a connection so the tab switch is drawn first; several requests for the same part run once.
+function Request-ServiceConnect([string]$Key) {
+    $s = $script:Svc[$Key]
+    if (-not $s -or $s.State -notin 'Off', 'Error' -or $script:PendingConnect -eq $Key) { return }
+    if ($ui.tabs.SelectedItem -ne $ui[$s.Tab]) { return }
+    $script:PendingConnect = $Key
+    [void]$script:Window.Dispatcher.BeginInvoke([Action] {
+        $k = $script:PendingConnect
+        $script:PendingConnect = $null
+        if ($k -and $script:Svc[$k].State -in 'Off', 'Error') { Invoke-Safe -What "Connect $k" -Action { Connect-Service $k } }
+    }, [Windows.Threading.DispatcherPriority]::Background)
 }
 
 function Update-DhcpServerListQuietly {
@@ -3440,9 +3445,10 @@ function Update-DhcpServerListQuietly {
 
 function Connect-Service([string]$Key) {
     $s = $script:Svc[$Key]
-    if ($s.State -eq 'Busy') { return }
-    if ($s.State -eq 'On') { Disconnect-Service $Key; Set-Status "$($s.Label) disconnected."; return }
-    if (-not $script:Cred) { if (-not (Request-Credential)) { return } }
+    if ($s.State -in 'Busy', 'On') { return }
+    if (-not $script:Cred) {
+        if (-not (Request-Credential)) { Set-Status 'Not connected: no credentials entered. Click the tab to try again.'; return }
+    }
     Set-ServiceState $Key 'Busy'
     try {
         switch ($Key) {
@@ -3484,7 +3490,7 @@ function Disconnect-Service([string]$Key, [switch]$KeepSessions) {
             $ui.treeAd.Items.Clear()
             $ui.gridAd.ItemsSource = $null
             $script:AdCurrent = $null; $script:AdFind = $null; $script:DomainInfo = $null
-            $ui.txtAdPath.Text = 'Click AD at the top to connect.'; $ui.txtAdPath.ToolTip = $null; $ui.txtAdCount.Text = ''
+            $ui.txtAdPath.Text = 'Not connected.'; $ui.txtAdPath.ToolTip = $null; $ui.txtAdCount.Text = ''
         }
         'DNS' {
             $ui.gridZones.ItemsSource = $null; $ui.gridDns.ItemsSource = $null
@@ -3503,22 +3509,26 @@ function Disconnect-Service([string]$Key, [switch]$KeepSessions) {
     }
 }
 
-foreach ($k in @($script:Svc.Keys)) {
-    Set-ServiceState $k 'Off'
-    $ui[$script:Svc[$k].Button].Tag = $k
-    $ui[$script:Svc[$k].Button].Add_Click({
-        param($sender, $e)
-        $key = $sender.Tag
-        Invoke-Safe -What "Connect $key" -Action { Connect-Service $key }
-    })
+foreach ($k in @($script:Svc.Keys)) { Set-ServiceState $k 'Off' }
+
+function Get-SelectedServiceKey {
+    @($script:Svc.Values | Where-Object { $ui[$_.Tab] -eq $ui.tabs.SelectedItem } | ForEach-Object { $_.Key })[0]
 }
 
-$ui.btnCred.Add_Click({ Invoke-Safe -What 'Credentials' -Action { if (Request-Credential) { Set-Status "Credentials set for $($script:Cred.UserName). Click AD, DNS or DHCP to connect." } } })
+$ui.btnCred.Add_Click({
+    Invoke-Safe -What 'Credentials' -Action {
+        if (Request-Credential) {
+            Set-Status "Credentials set for $($script:Cred.UserName)."
+            $k = Get-SelectedServiceKey
+            if ($k) { Request-ServiceConnect $k }
+        }
+    }
+})
 $ui.tabs.Add_SelectionChanged({
     param($sender, $e)
     if ($e.OriginalSource -ne $ui.tabs) { return }
-    $s = @($script:Svc.Values | Where-Object { $ui[$_.Tab] -eq $ui.tabs.SelectedItem })[0]
-    if ($s -and $s.State -ne 'On') { $ui.txtStatus.Text = "$($s.Label) is not connected. Click $($s.Label) at the top to connect." }
+    $k = Get-SelectedServiceKey
+    if ($k) { Request-ServiceConnect $k }
 })
 $ui.cmbDhcp.Add_DropDownOpened({
     if ($ui.cmbDhcp.Items.Count -eq 0 -and $script:Cred) { Invoke-Safe -What 'Find DHCP servers' -Action { Update-DhcpServerListQuietly } }
@@ -3783,7 +3793,9 @@ Read-Host 'Finished. Press Enter to close'
 # ---- window lifetime
 $script:Window.Add_ContentRendered({
     Write-Log "Started. Settings: $script:SettingsFile  Log: $script:LogFile"
-    Set-Status 'Click AD, DNS or DHCP at the top to connect. Each one connects on its own, so you only wait for what you use.'
+    # Lazy loading: only the tab that is open connects now; the others connect when you first open them.
+    $k = Get-SelectedServiceKey
+    if ($k) { Request-ServiceConnect $k }
 })
 $script:Window.Add_Closing({
     Save-ToolSettings

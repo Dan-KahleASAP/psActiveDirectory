@@ -20,15 +20,15 @@ Double-click `Start-ADAdminTool.cmd`, or run:
 powershell.exe -STA -ExecutionPolicy Bypass -File .\ADAdminTool.ps1
 ```
 
-Nothing connects at start. Click **AD**, **DNS** or **DHCP** at the top to connect just that part, so you
-only wait for what you use:
+Each part connects the first time you open its tab (lazy loading), so you only wait for what you use. At
+start only the Active Directory tab connects. A dot on each tab shows its state:
 
-- Grey: not connected. Yellow: connecting. Green: connected. Red: the connection failed (hover over it
-  for the reason; click to try again).
-- Click a green button to disconnect that part. A tab stays greyed out until its part is connected.
+- Grey: not connected yet. Yellow: connecting. Green: connected. Red: the connection failed. Hover over
+  the tab for the reason, and click it to try again.
+- Right-click a connected tab to **Reconnect** or **Disconnect** it.
 - AD and DNS share one connection when the DNS server is the domain controller.
 
-The first click asks for an on-prem admin account (`CONTOSO\adminuser` or `adminuser@contoso.local`). The
+The first connection asks for an on-prem admin account (`CONTOSO\adminuser` or `adminuser@contoso.local`). The
 password stays in memory only. The domain controller is found automatically. If no DHCP server is filled
 in, the authorized DHCP servers are read from AD; the drop-down lists them too.
 
