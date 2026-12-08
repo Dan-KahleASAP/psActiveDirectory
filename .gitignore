@@ -1,0 +1,17 @@
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editors
+.vscode/
+.vs/
+*.swp
+*~
+
+# Local tool output (the tool itself writes to %APPDATA%\ADAdminTool)
+*.log
+settings.json
+
+# Claude Code local settings
+.claude/settings.local.json
